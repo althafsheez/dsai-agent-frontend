@@ -10,13 +10,15 @@ from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from agentic.engine.ingestion import convert_bytes_to_parquet
+
 from ..errors import APIError
 from ..models import FileObject, LibraryEntry, Resource, ResourceLink
 from ..storage import LocalFileStorage
 from .dataset_preview import inspect_dataset
 
 
-DATASET_EXTENSIONS = {".csv", ".parquet", ".xlsx", ".xls"}
+DATASET_EXTENSIONS = {".csv", ".tsv", ".parquet", ".xlsx", ".xls"}
 CODE_EXTENSIONS = {".py", ".js", ".ts", ".tsx", ".jsx", ".sql", ".html", ".css", ".yaml", ".yml", ".sh", ".r"}
 ALLOWED_EXTENSIONS = DATASET_EXTENSIONS | CODE_EXTENSIONS | {".png", ".jpg", ".jpeg", ".pdf", ".txt", ".md", ".json"}
 
@@ -65,6 +67,23 @@ def register_upload(
     filename, content_type, content = upload
     extension = Path(filename).suffix.lower()
     file_object = store_file_object(session, storage, filename, content_type, content)
+    metadata: dict[str, object] = {"size_bytes": len(content), **inspect_dataset(filename, content)}
+    ingested = convert_bytes_to_parquet(filename, content)
+    if ingested is not None and ingested.parquet_bytes is not None:
+        if extension == ".parquet":
+            parquet_relative_path = file_object.relative_storage_path
+        else:
+            parquet_stored = storage.store_bytes(ingested.parquet_bytes)
+            parquet_relative_path = parquet_stored.relative_path
+        metadata.update({
+            "parquet_storage_path": parquet_relative_path,
+            "parquet_size_bytes": len(ingested.parquet_bytes),
+            "table_name": ingested.table_name,
+            "duckdb_schema": list(ingested.schema),
+            "row_count": ingested.row_count if metadata.get("row_count") is None else metadata["row_count"],
+            "column_count": len(ingested.schema) if metadata.get("column_count") is None else metadata["column_count"],
+            **ingested.headers.to_metadata(),
+        })
     resource = Resource(
         resource_type="dataset" if extension in DATASET_EXTENSIONS else "artifact",
         file_object_id=file_object.id,
@@ -72,7 +91,7 @@ def register_upload(
         origin="uploaded",
         source="input",
         created_by=user_id,
-        metadata_json={"size_bytes": len(content), **inspect_dataset(filename, content)},
+        metadata_json=metadata,
     )
     session.add(resource)
     session.flush()

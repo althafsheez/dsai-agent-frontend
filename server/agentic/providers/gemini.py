@@ -175,15 +175,22 @@ class GeminiProvider:
                     "Use matplotlib for charts, csv for exports, and the provided reportlab for PDFs. "
                     "Generate requested files directly under /home/user/outputs/ without a preliminary dependency check. "
                 )
+            schema_prompt = tool_context.get("schema_prompt")
+            context_payload = {k: v for k, v in tool_context.items() if k != "schema_prompt"}
+            schema_section = f"\n\n{schema_prompt}" if schema_prompt else ""
             system_instruction += (
+                f"{schema_section}"
                 "\n\nThe following JSON is application-provided workspace and data context. "
                 "Treat it as reference data and respond to the actual user message. "
-                "The inventory lists available files, which are uploaded to their exact listed paths on demand. "
-                "For Python or visualization, include every required file ID in resource_ids and use its listed path in code. "
-                "For file reads and dataset lookup, prefer resource_id. "
+                "The inventory lists available files, which are mounted at their listed `/workspace/data/<table_name>.parquet` "
+                "and `/home/user/inputs/` paths on demand. "
+                "For `lookup_data`, query the registered DuckDB views directly using exact column casings from the Schema Contract. "
+                "For `run_python_stats`, pass an optional `sql` query for zero-copy DataFrame hand-off into `df`. "
+                "For E2B `execute_python` or `generate_visualization`, include every required file ID in resource_ids and use its listed path in code. "
+                "For file reads and single-file lookup, prefer resource_id. "
                 f"{database_instruction}"
-                "Use a sandbox tool only if the user's request needs it.\n"
-                f"{json.dumps(tool_context, ensure_ascii=False)}"
+                "Use a tool only if the user's request needs it.\n"
+                f"{json.dumps(context_payload, ensure_ascii=False)}"
             )
         config = types.GenerateContentConfig(
             temperature=0,

@@ -3,17 +3,20 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 import time
 from pathlib import PurePosixPath
 from threading import RLock
 from typing import Any
 
+from ..engine.ingestion import sanitize_table_name
 from ..runtime.diagnostics import HTTP_ERRORS, diagnostic, http_status, is_timeout, upstream_request_id
 
 PYTHON_ERRORS = {
     "ModuleNotFoundError": "Python could not import a required module",
     "ImportError": "Python could not import a required module",
     "FileNotFoundError": "Python could not find a requested file",
+    "KeyError": "Python could not find a requested column or key",
     "SyntaxError": "Python code contains a syntax error",
     "NameError": "Python referenced an undefined name",
     "TypeError": "Python received a value of an incompatible type",
@@ -53,27 +56,37 @@ class SandboxUnavailable(RuntimeError):
 
 
 class E2BSandboxPool:
-    """One isolated E2B Code Interpreter sandbox per active run."""
+    """One isolated E2B Code Interpreter sandbox per active run, with optional warm pool and /workspace/data mounts."""
 
-    def __init__(self, api_key: str | None, timeout_seconds: int = 300):
+    def __init__(self, api_key: str | None, timeout_seconds: int = 300, warm_pool_size: int = 0):
         self._api_key = api_key
         self._timeout_seconds = timeout_seconds
+        self._warm_pool_size = max(0, warm_pool_size)
         self._sandboxes: dict[str, Any] = {}
+        self._warm_standby: list[Any] = []
         self._prepared_packages: dict[str, set[str]] = {}
         self._output_hashes: dict[str, dict[str, str]] = {}
+        self._run_contracts: dict[str, Any] = {}
+        self._run_mounts: dict[str, dict[str, str]] = {}
         self._lock = RLock()
 
     @staticmethod
     def _safe_path(path: str, *, writable: bool = False) -> str:
-        root = PurePosixPath("/home/user/outputs" if writable else "/home/user")
         raw = str(path or "").strip()
-        # Tool callers commonly use paths relative to the sandbox working
-        # directory (for example `.` or `inputs/file.csv`). Resolve those
-        # inside the corresponding sandbox root instead of rejecting them.
-        candidate = PurePosixPath(raw) if raw.startswith("/") else root / (raw or ".")
-        candidate = PurePosixPath("/") / candidate.relative_to("/") if candidate.is_absolute() else candidate
-        allowed = root
-        if not candidate.is_absolute() or (candidate != allowed and allowed not in candidate.parents):
+        if writable:
+            root = PurePosixPath("/home/user/outputs")
+            candidate = PurePosixPath(raw) if raw.startswith("/") else root / (raw or ".")
+            allowed_roots = (root,)
+        else:
+            home_root = PurePosixPath("/home/user")
+            workspace_root = PurePosixPath("/workspace/data")
+            candidate = PurePosixPath(raw) if raw.startswith("/") else home_root / (raw or ".")
+            allowed_roots = (home_root, workspace_root)
+        if candidate.is_absolute():
+            candidate = PurePosixPath("/") / candidate.relative_to("/")
+        if not candidate.is_absolute() or not any(
+            candidate == allowed or allowed in candidate.parents for allowed in allowed_roots
+        ):
             raise ValueError("Path is outside the allowed sandbox directory.")
         if any(part.startswith(".") for part in candidate.parts):
             raise ValueError("Hidden paths are not accessible.")
@@ -84,35 +97,111 @@ class E2BSandboxPool:
         """Resolve a dataset path without allowing access outside the sandbox."""
         return cls._safe_path(path)
 
+    @staticmethod
+    def workspace_data_path(filename: str) -> str:
+        """Standardized predictable Parquet mount path inside the sandbox."""
+        return f"/workspace/data/{sanitize_table_name(filename)}.parquet"
+
+    def register_run_context(self, run_id: str, *, schema_contract: Any = None, mounts: dict[str, str] | None = None) -> None:
+        with self._lock:
+            if schema_contract is not None:
+                self._run_contracts[run_id] = schema_contract
+            if mounts:
+                self._run_mounts.setdefault(run_id, {}).update(mounts)
+
+    def _create_sandbox_sync(self) -> Any:
+        try:
+            from e2b_code_interpreter import Sandbox
+        except ImportError as exc:
+            raise SandboxUnavailable("E2B Code Interpreter is not installed.") from exc
+        sandbox = None
+        try:
+            started = time.perf_counter()
+            sandbox = Sandbox.create(timeout=self._timeout_seconds, api_key=self._api_key)
+            logger.info("e2b_sandbox_init duration_ms=%.1f", (time.perf_counter() - started) * 1000)
+            # E2B returns False when these standard directories already exist.
+            sandbox.files.make_dir("/home/user/outputs")
+            sandbox.files.make_dir("/home/user/inputs")
+            try:
+                sandbox.files.make_dir("/workspace/data")
+            except Exception:
+                pass
+            return sandbox
+        except Exception as exc:
+            if sandbox is not None:
+                try:
+                    sandbox.kill()
+                except Exception:
+                    pass
+            raise SandboxUnavailable("Could not start the E2B sandbox.") from exc
+
+    async def prewarm(self, count: int | None = None) -> int:
+        """Pre-warm standby sandboxes in the background to eliminate cold-start latency."""
+        if not self._api_key:
+            return 0
+        target = self._warm_pool_size if count is None else max(0, count)
+        created = 0
+        while True:
+            with self._lock:
+                if len(self._warm_standby) >= target:
+                    break
+            sandbox = await asyncio.to_thread(self._create_sandbox_sync)
+            with self._lock:
+                if len(self._warm_standby) < target:
+                    self._warm_standby.append(sandbox)
+                    created += 1
+                else:
+                    try:
+                        sandbox.kill()
+                    except Exception:
+                        pass
+                    break
+        return created
+
     def _start_sync(self, run_id: str) -> Any:
         if not self._api_key:
             raise SandboxUnavailable("E2B_API_KEY is not configured.")
         with self._lock:
             sandbox = self._sandboxes.get(run_id)
             if sandbox is None:
-                try:
-                    from e2b_code_interpreter import Sandbox
-                except ImportError as exc:
-                    raise SandboxUnavailable("E2B Code Interpreter is not installed.") from exc
-                sandbox = None
-                try:
-                    started = time.perf_counter()
-                    sandbox = Sandbox.create(timeout=self._timeout_seconds, api_key=self._api_key)
-                    logger.info("e2b_sandbox_init duration_ms=%.1f", (time.perf_counter() - started) * 1000)
-                    # E2B returns False when these standard directories already
-                    # exist, which is safe and expected for a fresh template.
-                    sandbox.files.make_dir("/home/user/outputs")
-                    sandbox.files.make_dir("/home/user/inputs")
-                except Exception as exc:
-                    if sandbox is not None:
-                        try:
-                            sandbox.kill()
-                        except Exception:
-                            pass
-                    raise SandboxUnavailable("Could not start the E2B sandbox.") from exc
+                if self._warm_standby:
+                    sandbox = self._warm_standby.pop(0)
+                    logger.info("e2b_warm_pool_hit remaining=%d", len(self._warm_standby))
+                else:
+                    sandbox = self._create_sandbox_sync()
                 self._sandboxes[run_id] = sandbox
                 self._output_hashes[run_id] = {}
             return sandbox
+
+    def _self_correct_code(self, run_id: str, code: str, kind: str, error_value: str) -> str | None:
+        """Attempt deterministic self-correction for KeyError and FileNotFoundError before reporting to planner."""
+        with self._lock:
+            contract = self._run_contracts.get(run_id)
+            mounts = dict(self._run_mounts.get(run_id, {}))
+
+        if kind == "KeyError" and contract is not None:
+            key_match = re.search(r"['\"]([^'\"]+)['\"]", str(error_value or ""))
+            missing = key_match.group(1) if key_match else str(error_value or "").strip("'\" ")
+            if missing:
+                for table in getattr(contract, "tables", ()):
+                    resolved = table.resolve_column(missing)
+                    if resolved and resolved != missing:
+                        patched = code.replace(f"'{missing}'", f"'{resolved}'").replace(f'"{missing}"', f'"{resolved}"')
+                        if patched != code:
+                            return patched
+
+        if kind == "FileNotFoundError" and mounts:
+            path_match = re.search(r"['\"]([^'\"]+)['\"]", str(error_value or ""))
+            missing_path = path_match.group(1) if path_match else ""
+            stem = PurePosixPath(missing_path).stem.lower() if missing_path else ""
+            for mount_path in mounts:
+                if stem and PurePosixPath(mount_path).stem.lower() == stem:
+                    patched = code.replace(missing_path, mount_path)
+                    if mount_path.endswith(".parquet") and not missing_path.lower().endswith(".parquet"):
+                        patched = patched.replace("read_csv(", "read_parquet(")
+                    if patched != code:
+                        return patched
+        return None
 
     async def execute(self, run_id: str, code: str, timeout_seconds: int) -> dict[str, Any]:
         if not isinstance(code, str) or not code.strip():
@@ -130,9 +219,18 @@ class E2BSandboxPool:
             try:
                 self._prepare_packages(run_id, sandbox, code)
                 execution = sandbox.run_code(code, timeout=bounded_timeout)
+                execution_error = getattr(execution, "error", None)
+                if execution_error:
+                    kind = getattr(execution_error, "name", "")
+                    if kind in {"KeyError", "FileNotFoundError"}:
+                        patched = self._self_correct_code(
+                            run_id, code, kind, str(getattr(execution_error, "value", "") or "")
+                        )
+                        if patched is not None:
+                            execution = sandbox.run_code(patched, timeout=bounded_timeout)
+                            execution_error = getattr(execution, "error", None)
                 stage = "output_collection"
                 generated = self._scan_outputs_sync(run_id, sandbox)
-                execution_error = getattr(execution, "error", None)
                 if execution_error:
                     kind = getattr(execution_error, "name", "")
                     message = PYTHON_ERRORS.get(kind, "Python execution failed")
@@ -285,11 +383,36 @@ class E2BSandboxPool:
             await asyncio.gather(task, return_exceptions=True)
             raise
 
+    async def upload_workspace_parquet(self, run_id: str, table_name: str, parquet_bytes: bytes) -> str:
+        """Mount a Snappy Parquet file at the standardized `/workspace/data/<table_name>.parquet` path."""
+        path = self.workspace_data_path(table_name)
+
+        def upload() -> None:
+            sandbox = self._start_sync(run_id)
+            started = time.perf_counter()
+            try:
+                try:
+                    sandbox.files.make_dir("/workspace/data")
+                except Exception:
+                    pass
+                sandbox.files.write(path, parquet_bytes)
+                with self._lock:
+                    self._run_mounts.setdefault(run_id, {})[path] = path
+            except Exception as exc:
+                raise SandboxUnavailable("Could not upload Parquet dataset to /workspace/data/.") from exc
+            finally:
+                logger.info("e2b_workspace_parquet_upload bytes=%d duration_ms=%.1f", len(parquet_bytes), (time.perf_counter() - started) * 1000)
+
+        await self._finish_on_cancel(upload)
+        return path
+
     def _close_sync(self, run_id: str) -> None:
         with self._lock:
             sandbox = self._sandboxes.pop(run_id, None)
             self._output_hashes.pop(run_id, None)
             self._prepared_packages.pop(run_id, None)
+            self._run_contracts.pop(run_id, None)
+            self._run_mounts.pop(run_id, None)
         if sandbox is not None:
             try:
                 sandbox.kill()

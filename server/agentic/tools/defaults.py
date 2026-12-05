@@ -1,17 +1,19 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import re
+import os
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import httpx
 
+from ..engine.duckdb_engine import DuckDBEngine, validate_read_only_sql
+from ..engine.ingestion import sanitize_table_name
+from ..engine.python_worker import WarmPythonWorkerPool
 from ..execution.e2b import E2BSandboxPool, SandboxUnavailable
 from ..runtime.contracts import ToolContext, ToolHost
 from .registry import ToolDefinition, ToolHandler, ToolRegistry
@@ -23,6 +25,7 @@ def _object_schema(properties: dict[str, Any], required: list[str]) -> dict[str,
 
 logger = logging.getLogger("agentic.performance")
 _UNAVAILABLE_INPUT = "An input resource is missing or unavailable in this chat. Choose an authorized resource from the file inventory."
+_TABULAR_EXTS = frozenset({".csv", ".tsv", ".parquet"})
 
 
 @dataclass
@@ -62,8 +65,11 @@ def _file_inputs(arguments: dict[str, Any], context: ToolContext) -> tuple[dict[
     if not isinstance(path, str) or not path.strip():
         raise ValueError("Provide resource_id or a sandbox path.")
     safe = E2BSandboxPool.safe_input_path(path)
-    if PurePosixPath(safe).is_relative_to("/home/user/inputs"):
-        files = tuple(file for file in context.input_resources if file["path"] == safe)
+    if PurePosixPath(safe).is_relative_to("/home/user/inputs") or PurePosixPath(safe).is_relative_to("/workspace/data"):
+        files = tuple(
+            file for file in context.input_resources
+            if file.get("path") == safe or file.get("sandbox_mount_path") == safe
+        )
         if len(files) != 1:
             raise ValueError(_UNAVAILABLE_INPUT)
         return files
@@ -71,15 +77,21 @@ def _file_inputs(arguments: dict[str, Any], context: ToolContext) -> tuple[dict[
 
 
 def _lookup_sql(arguments: dict[str, Any]) -> str:
-    sql = str(arguments.get("sql", "")).strip()
-    if not re.match(r"(?is)^select\b", sql) or ";" in sql or re.search(r"(?is)\b(insert|update|delete|drop|alter|attach|copy|install|load|pragma|call)\b", sql):
-        raise ValueError("Only one read-only SELECT query is allowed.")
-    return sql
+    return validate_read_only_sql(str(arguments.get("sql", "")))
+
+
+def _is_tabular_resource(file_meta: dict[str, Any]) -> bool:
+    name = str(file_meta.get("name", ""))
+    ext = Path(name).suffix.lower()
+    return ext in _TABULAR_EXTS or (file_meta.get("resource_type") == "dataset" and ext not in {".xlsx", ".xls"})
 
 
 def _lookup_inputs(arguments: dict[str, Any], context: ToolContext) -> tuple[dict[str, Any], ...]:
     _lookup_sql(arguments)
-    return _file_inputs(arguments, context)
+    if arguments.get("resource_id") is not None or arguments.get("path") is not None:
+        return _file_inputs(arguments, context)
+    # Multi-table SQL mode: authorize all tabular datasets in the chat/workspace inventory.
+    return tuple(file for file in context.input_resources if _is_tabular_resource(file))
 
 
 def _selected_path(arguments: dict[str, Any], context: ToolContext) -> str:
@@ -93,13 +105,123 @@ def build_tool_registry(
     host: ToolHost,
     *,
     tavily_api_key: str | None,
+    python_worker_pool: WarmPythonWorkerPool | None = None,
 ) -> ToolRegistry:
     staged: dict[str, RunInputs] = defaultdict(RunInputs)
+    run_duckdb: dict[str, DuckDBEngine] = {}
+    run_table_map: dict[str, dict[str, str]] = {}
+    worker_pool = python_worker_pool or WarmPythonWorkerPool(pool_size=2, default_timeout=5.0)
+
+    def _ensure_duckdb_loaded(
+        context: ToolContext,
+        selected_inputs: tuple[dict[str, Any], ...] | None = None,
+    ) -> DuckDBEngine:
+        engine = run_duckdb.get(context.run_id)
+        table_map = run_table_map.get(context.run_id)
+        if engine is None or table_map is None:
+            engine = DuckDBEngine()
+            table_map = {}
+            tabular = tuple(file for file in context.input_resources if _is_tabular_resource(file))
+            if selected_inputs:
+                seen_ids = {f["resource_id"] for f in tabular}
+                tabular = tabular + tuple(f for f in selected_inputs if f["resource_id"] not in seen_ids)
+
+            if tabular:
+                ids = tuple(f["resource_id"] for f in tabular)
+                local_parquets: dict[str, tuple[str, str]] = {}
+                resolve_parquet = getattr(host, "resolve_local_parquet_paths", None)
+                if callable(resolve_parquet):
+                    local_parquets = resolve_parquet(context, ids)
+
+                missing_ids = tuple(rid for rid in ids if rid not in local_parquets)
+                raw_sources = host.resolve_inputs(context, missing_ids) if missing_ids else {}
+
+                used_names: set[str] = set()
+                for file_meta in tabular:
+                    rid = file_meta["resource_id"]
+                    base_name = str(file_meta.get("table_name") or sanitize_table_name(str(file_meta.get("name", "dataset"))))
+                    tname = base_name
+                    suffix = 2
+                    while tname in used_names:
+                        tname = f"{base_name}_{suffix}"
+                        suffix += 1
+                    used_names.add(tname)
+
+                    if rid in local_parquets:
+                        orig_name, pq_path = local_parquets[rid]
+                        reg = engine.register_parquet_view(
+                            pq_path,
+                            tname,
+                            original_filename=orig_name,
+                            resource_id=rid,
+                            sandbox_mount_path=f"/workspace/data/{tname}.parquet",
+                        )
+                    elif rid in raw_sources:
+                        src = raw_sources[rid]
+                        raw_bytes = src.read_bytes()
+                        safe_fname = Path(src.filename).name or f"{tname}.csv"
+                        temp_path = os.path.join(str(engine._cache_dir), f"{rid}_{safe_fname}")
+                        with open(temp_path, "wb") as fh:
+                            fh.write(raw_bytes)
+                        reg = engine.register_dataset(temp_path, table_name=tname, resource_id=rid)
+                    else:
+                        continue
+
+                    if reg.get("error") is None:
+                        table_map[rid] = reg["table_name"]
+
+                if len(table_map) == 1:
+                    only_rid, only_tname = next(iter(table_map.items()))
+                    if only_tname != "dataset":
+                        only_contract = engine.get_schema_contract().get_table(only_tname)
+                        if only_contract is not None:
+                            engine.register_parquet_view(
+                                only_contract.parquet_path,
+                                "dataset",
+                                original_filename=only_contract.original_filename,
+                                resource_id=only_rid,
+                                sandbox_mount_path=only_contract.sandbox_mount_path,
+                            )
+
+            run_duckdb[context.run_id] = engine
+            run_table_map[context.run_id] = table_map
+            contract = engine.get_schema_contract()
+            if contract.tables and hasattr(sandbox_pool, "register_run_context"):
+                sandbox_pool.register_run_context(context.run_id, schema_contract=contract)
+
+        # If a specific single resource was selected for `lookup_data(..., resource_id=...)`, alias it as `dataset`.
+        if selected_inputs and len(selected_inputs) == 1:
+            sel_rid = selected_inputs[0]["resource_id"]
+            sel_tname = table_map.get(sel_rid)
+            if sel_tname and sel_tname != "dataset":
+                sel_contract = engine.get_schema_contract().get_table(sel_tname)
+                if sel_contract is not None:
+                    engine.register_parquet_view(
+                        sel_contract.parquet_path,
+                        "dataset",
+                        original_filename=sel_contract.original_filename,
+                        resource_id=sel_rid,
+                        sandbox_mount_path=sel_contract.sandbox_mount_path,
+                    )
+
+        return engine
 
     async def prepare(context: ToolContext) -> dict[str, Any]:
-        return await host.prepare(context, sandbox_pool.input_path)
+        prepared = await host.prepare(context, sandbox_pool.input_path)
+        if any(_is_tabular_resource(f) for f in context.input_resources):
+            engine = await asyncio.to_thread(_ensure_duckdb_loaded, context)
+            contract = engine.get_schema_contract()
+            if contract.tables:
+                prepared["schema_contract"] = contract.to_dict()
+                prepared["schema_prompt"] = contract.to_prompt_snippet()
+        return prepared
 
     async def cleanup(context: ToolContext) -> None:
+        engine = run_duckdb.pop(context.run_id, None)
+        run_table_map.pop(context.run_id, None)
+        if engine is not None:
+            engine.close()
+
         state = staged.get(context.run_id)
         if state is None:
             await sandbox_pool.close(context.run_id)
@@ -142,6 +264,10 @@ def build_tool_registry(
                     for resource_id in resource_ids
                 ):
                     raise ValueError(_UNAVAILABLE_INPUT)
+                local_parquets: dict[str, tuple[str, str]] = {}
+                resolve_parquet = getattr(host, "resolve_local_parquet_paths", None)
+                if getattr(sandbox_pool, "_api_key", None) and callable(resolve_parquet):
+                    local_parquets = resolve_parquet(context, resource_ids)
                 for resource_id in resource_ids:
                     if resource_id in state.paths:
                         continue
@@ -152,6 +278,13 @@ def build_tool_registry(
                         await sandbox_pool.close(context.run_id)
                         state.paths.clear()
                         raise SandboxUnavailable("The uploaded path did not match the file inventory.")
+                    # Mirror pre-converted Parquet under standardized /workspace/data/<clean_name>.parquet in real sandboxes.
+                    if resource_id in local_parquets and hasattr(sandbox_pool, "upload_workspace_parquet"):
+                        orig_name, pq_local_path = local_parquets[resource_id]
+                        pq_bytes = await asyncio.to_thread(Path(pq_local_path).read_bytes)
+                        await sandbox_pool.upload_workspace_parquet(
+                            context.run_id, sanitize_table_name(orig_name), pq_bytes,
+                        )
                     state.paths[resource_id] = path
                     uploaded += 1
                     total_bytes += len(content)
@@ -240,9 +373,37 @@ def build_tool_registry(
         if "FileNotFoundError" in str(result.get("error") or ""):
             result["error"] += (
                 " For a chat or workspace file, retry with its ID in resource_ids "
-                "and open the exact sandbox path from the inventory."
+                "and open `/workspace/data/<table_name>.parquet` or the exact sandbox path from the inventory."
             )
         return await persist_generated(result, context)
+
+    async def run_python_stats(arguments: dict[str, Any], context: ToolContext) -> dict[str, Any]:
+        """In-process Routing Tier 2 execution with zero-copy DuckDB DataFrame hand-off."""
+        code = str(arguments.get("code", ""))
+        sql = arguments.get("sql")
+        timeout = float(max(1, min(int(arguments.get("timeout_seconds", 5)), 15)))
+        if not code.strip():
+            return {"success": False, "error": "Python code cannot be empty."}
+        engine = await asyncio.to_thread(_ensure_duckdb_loaded, context)
+        contract = engine.get_schema_contract()
+        if sql:
+            try:
+                sql = validate_read_only_sql(str(sql))
+            except ValueError as exc:
+                return {"success": False, "error": str(exc)}
+        res = await asyncio.to_thread(
+            worker_pool.execute,
+            code,
+            timeout=timeout,
+            sql=sql,
+            duckdb_engine=engine,
+            schema_contract=contract,
+        )
+        return {
+            "success": res.get("error") is None,
+            "engine": "python_worker_in_process",
+            **res,
+        }
 
     async def list_files(arguments: dict[str, Any], context: ToolContext) -> dict[str, Any]:
         return await sandbox_pool.list_files(context.run_id, str(arguments.get("directory", "/home/user/outputs")))
@@ -258,29 +419,31 @@ def build_tool_registry(
         return result
 
     async def lookup_data(arguments: dict[str, Any], context: ToolContext) -> dict[str, Any]:
-        path = _selected_path(arguments, context)
+        """In-process DuckDB analytical SQL query (<20ms) across single or multi-table Parquet views."""
         sql = _lookup_sql(arguments)
-        quoted_path = path.replace("'", "''")
-        extension = path.rsplit(".", 1)[-1].lower()
-        if extension not in {"csv", "parquet"}:
-            return {"error": "Dataset lookup supports CSV and Parquet files."}
-        source = f"read_csv_auto('{quoted_path}')" if extension == "csv" else f"read_parquet('{quoted_path}')"
-        code = (
-            "import duckdb, json\n"
-            f"con=duckdb.connect(':memory:')\ncon.execute(\"CREATE VIEW dataset AS SELECT * FROM {source}\")\n"
-            f"rows=con.execute({json.dumps(sql)}).fetchdf().head(200)\n"
-            "print(rows.to_json(orient='records', date_format='iso'))\n"
-        )
-        result = await persist_generated(await sandbox_pool.execute(context.run_id, code, 30), context)
-        if not result.get("success"):
-            return result
-        try:
-            rows = json.loads(str(result.get("stdout", "[]")))
-            if not isinstance(rows, list):
-                return {**result, "error": "Dataset query returned an unreadable result."}
-            return {**result, "rows": rows[:50], "truncated": len(rows) > 50, "sql": sql, "code": code}
-        except json.JSONDecodeError:
-            return {**result, "error": "Dataset query returned an unreadable result."}
+        selected = context.input_resources if (arguments.get("resource_id") or arguments.get("path")) else None
+        engine = await asyncio.to_thread(_ensure_duckdb_loaded, context, selected)
+        result = await asyncio.to_thread(engine.run_query, sql, 50)
+        logger.info("duckdb_lookup_data duration_ms=%.3f error=%s", result.get("execution_time_ms", 0), bool(result.get("error")))
+        if result.get("error"):
+            return {
+                "success": False,
+                "engine": "duckdb_in_process",
+                "error": result["error"],
+                "sql": result.get("sql", sql),
+                "execution_time_ms": result.get("execution_time_ms", 0),
+            }
+        return {
+            "success": True,
+            "engine": "duckdb_in_process",
+            "columns": result["columns"],
+            "rows": result["rows"],
+            "row_count": result["row_count"],
+            "truncated": result.get("truncated", False),
+            "execution_time_ms": result["execution_time_ms"],
+            "repairs": result.get("repairs", []),
+            "sql": result.get("sql", sql),
+        }
 
     async def save_memory(arguments: dict[str, Any], context: ToolContext) -> dict[str, Any]:
         key = str(arguments.get("key", "")).strip()[:100]
@@ -300,6 +463,11 @@ def build_tool_registry(
             "description": "IDs of all chat or workspace files this code reads. Omit for code without input files.",
         },
     }, ["code"])
+    stats_schema = _object_schema({
+        "code": {"type": "string", "description": "Python statistical/ML code using pandas (pd), numpy (np), scipy.stats (stats), or pre-bound `df`."},
+        "sql": {"type": "string", "description": "Optional read-only DuckDB SELECT query whose result is loaded zero-copy into `df` before running `code`."},
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 15},
+    }, ["code"])
     file_properties = {
         "resource_id": {"type": "string", "description": "Authorized resource ID from the inventory."},
         "path": {"type": "string", "description": "Exact inventory path or a path to a file already in this sandbox."},
@@ -307,8 +475,14 @@ def build_tool_registry(
     definitions = [
         ToolDefinition("web_search", "Search the public web for current information.", _object_schema({"query": {"type": "string"}, "num_results": {"type": "integer", "minimum": 1, "maximum": 10}}, ["query"]), web_search),
         ToolDefinition(
-            "execute_python", "Execute Python in E2B. Declare input resource IDs and use their listed paths. Save generated files under /home/user/outputs/.",
+            "execute_python",
+            "Execute Python in E2B for generating downloadable charts, CSVs, or PDFs under /home/user/outputs/. Declare input resource IDs and use `/workspace/data/<table_name>.parquet` or listed paths.",
             python_schema, with_inputs(execute_python), _python_inputs,
+        ),
+        ToolDefinition(
+            "run_python_stats",
+            "Execute fast in-process Python (scipy.stats, numpy, pandas) for inferential statistics or ML. Pass `sql` for zero-copy DuckDB DataFrame hand-off into `df`.",
+            stats_schema, run_python_stats,
         ),
         ToolDefinition(
             "list_files", "List files physically present in the sandbox. The file inventory includes additional authorized files that can be staged by ID.",
@@ -320,8 +494,9 @@ def build_tool_registry(
         ),
         ToolDefinition("write_file", "Write a bounded text file under /home/user/outputs/ in the E2B sandbox.", _object_schema({"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"]), with_inputs(write_file)),
         ToolDefinition(
-            "lookup_data", "Run one read-only SELECT against a CSV or Parquet file exposed as dataset. Supply resource_id or path.",
-            _object_schema({**file_properties, "sql": {"type": "string"}}, ["sql"]), with_inputs(lookup_data), _lookup_inputs,
+            "lookup_data",
+            "Execute a fast in-process read-only DuckDB SELECT/WITH query (<20ms) across registered Parquet table views or a single dataset (`dataset`). Use for ALL joins, aggregations, filters, date math, and rankings.",
+            _object_schema({**file_properties, "sql": {"type": "string"}}, ["sql"]), lookup_data, _lookup_inputs,
         ),
         ToolDefinition(
             "generate_visualization", "Create a chart with Python under /home/user/outputs/. Declare input resource IDs and use their listed paths.",

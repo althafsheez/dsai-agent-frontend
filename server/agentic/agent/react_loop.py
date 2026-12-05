@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing
 import logging
 import os
 import time
-from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional, Union
 
 from google import genai
 from google.genai import types
@@ -44,13 +44,16 @@ GEMINI_TOOLS = [
         function_declarations=[
             types.FunctionDeclaration(
                 name="run_duckdb_sql",
-                description="Execute an analytical SQL query in DuckDB over the dataset (table 'dataset'). Returns column names, preview rows, and latency.",
+                description=(
+                    "Execute an analytical read-only SQL query in-process in DuckDB (<20ms) over registered Parquet views "
+                    "(single-table 'dataset' or multi-table schema views). Use for ALL joins, aggregations, filters, top-K, date math, and windows."
+                ),
                 parameters_json_schema={
                     "type": "object",
                     "properties": {
                         "sql": {
                             "type": "string",
-                            "description": "The DuckDB SQL query to execute, e.g. 'SELECT count(*), avg(metric) FROM dataset'",
+                            "description": "The DuckDB SQL query to execute using exact double-quoted column casings from the Schema Contract.",
                         }
                     },
                     "required": ["sql"],
@@ -58,14 +61,22 @@ GEMINI_TOOLS = [
             ),
             types.FunctionDeclaration(
                 name="run_python_code",
-                description="Execute Python code in a persistent warm session (with pandas as pd, numpy as np, scipy, stats, and df loaded). Use print() to output results. Returns stdout/stderr and latency.",
+                description=(
+                    "Execute Python in a persistent warm session (pandas as pd, numpy as np, scipy, stats, pyarrow as pa, sql_to_df, sql_to_arrow). "
+                    "Strictly for inferential statistics, regressions, ML, or complex scientific transforms. "
+                    "Optionally pass 'sql' to zero-copy hand-off query results directly into 'df' before executing 'code'."
+                ),
                 parameters_json_schema={
                     "type": "object",
                     "properties": {
                         "code": {
                             "type": "string",
                             "description": "The Python code snippet to execute",
-                        }
+                        },
+                        "sql": {
+                            "type": "string",
+                            "description": "Optional DuckDB SELECT query whose result is bound zero-copy into 'df' before running 'code'.",
+                        },
                     },
                     "required": ["code"],
                 },
@@ -165,7 +176,12 @@ class ReActAgent:
             return self.duckdb_engine.run_query(sql)
         elif name == "run_python_code":
             code = args.get("code", "")
-            return self.python_worker.execute(code)
+            sql = args.get("sql")
+            return self.python_worker.execute(
+                code,
+                sql=sql,
+                duckdb_engine=self.duckdb_engine,
+            )
         elif name == "web_search":
             query = args.get("query", "")
             return self.web_search(query)
@@ -173,55 +189,80 @@ class ReActAgent:
             return {"error": f"Unknown tool: {name}"}
 
     async def stream_query(
-        self, query: str, dataset_path: Optional[str] = None
+        self,
+        query: str,
+        dataset_path: Optional[Union[str, Sequence[str], Mapping[str, str]]] = None,
+        dataset_paths: Optional[Union[Sequence[str], Mapping[str, str]]] = None,
+        response_idle_timeout: float | None = 15.0,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         Stream the ReAct execution loop as SSE-friendly event dictionaries.
+        Supports single or multi-table datasets ingested into Parquet-backed DuckDB views
+        and injected via deterministic Schema Contracts.
         """
         start_time = time.perf_counter()
-        schema_info: List[Dict[str, str]] = []
+        self.python_worker.attach_duckdb(self.duckdb_engine)
 
-        # 1. Register dataset if provided
-        if dataset_path and os.path.exists(dataset_path):
-            yield {"type": "status", "content": f"Registering dataset: {dataset_path}"}
-            reg_res = self.duckdb_engine.register_dataset(dataset_path, "dataset")
-            schema_info = reg_res.get("schema", [])
-            yield {
-                "type": "status",
-                "content": f"DuckDB table 'dataset' ready in {reg_res.get('execution_time_ms', 0)}ms",
-            }
+        # Normalize single or multi-table inputs into a {table_name: path} sequence.
+        raw_sources: list[tuple[str | None, str]] = []
+        target = dataset_paths if dataset_paths is not None else dataset_path
+        if isinstance(target, str):
+            if os.path.exists(target):
+                raw_sources.append(("dataset", target))
+        elif isinstance(target, Mapping):
+            for tname, fpath in target.items():
+                if fpath and os.path.exists(fpath):
+                    raw_sources.append((str(tname), str(fpath)))
+        elif isinstance(target, Sequence):
+            for fpath in target:
+                if fpath and os.path.exists(str(fpath)):
+                    raw_sources.append((None, str(fpath)))
 
-            # Pre-load into warm python worker as `df`
-            norm_path = dataset_path.replace("\\", "/")
-            if norm_path.endswith(".parquet"):
-                load_code = f"df = pd.read_parquet(r'{norm_path}')"
+        # 1. Ingest into Snappy Parquet & register clean DuckDB views (zero per-query CSV reads).
+        registered: list[dict[str, Any]] = []
+        for tname, fpath in raw_sources:
+            yield {"type": "status", "content": f"Registering Parquet view: {os.path.basename(fpath)}"}
+            if tname == "dataset" and len(raw_sources) == 1:
+                from agentic.engine.ingestion import sanitize_table_name
+                clean_alias = sanitize_table_name(os.path.basename(fpath))
+                reg_res = self.duckdb_engine.register_dataset(
+                    fpath,
+                    table_name="dataset",
+                    alias_table_name=clean_alias if clean_alias != "dataset" else None,
+                )
             else:
-                load_code = f"df = pd.read_csv(r'{norm_path}')"
-            py_res = self.python_worker.execute(load_code)
+                reg_res = self.duckdb_engine.register_dataset(fpath, table_name=tname)
+            registered.append(reg_res)
             yield {
                 "type": "status",
-                "content": f"Python 'df' dataframe warmed in {py_res.get('execution_time_ms', 0)}ms",
+                "content": f"DuckDB view '{reg_res.get('table_name')}' ready in {reg_res.get('execution_time_ms', 0)}ms",
             }
 
-        # Format system prompt with dataset context if available
-        system_content = SYSTEM_PROMPT
-        if schema_info:
-            cols_str = ", ".join([f"{c['column_name']} ({c['column_type']})" for c in schema_info])
-            system_content += f"\n\nActive Dataset Schema (table 'dataset' / dataframe 'df'):\nColumns: {cols_str}\n"
+        schema_contract = self.duckdb_engine.get_schema_contract()
+        if schema_contract.tables:
+            self.python_worker.register_schema_contract(schema_contract)
 
-        # 2. Check if Gemini API key is present
+        # 2. Inject deterministic Schema Contract into system prompt before generation.
+        system_content = SYSTEM_PROMPT
+        schema_snippet = schema_contract.to_prompt_snippet()
+        if schema_snippet:
+            system_content += f"\n\n{schema_snippet}\n"
+
+        # 3. Check if Gemini API key is present
         if not self.api_key:
             yield {
                 "type": "status",
                 "content": "No GEMINI_API_KEY detected in server/agentic/.env or environment. Running Phase 0 fallback...",
             }
-            if schema_info:
-                preview = self.duckdb_engine.run_query("SELECT * FROM dataset LIMIT 5")
-                cnt = self.duckdb_engine.run_query("SELECT count(*) as total_rows FROM dataset")
+            if schema_contract.tables:
+                first_table = schema_contract.tables[0].table_name
+                preview = self.duckdb_engine.run_query(f'SELECT * FROM "{first_table}" LIMIT 5')
+                cnt = self.duckdb_engine.run_query(f'SELECT count(*) as total_rows FROM "{first_table}"')
                 total = cnt.get("rows", [{}])[0].get("total_rows", "unknown")
                 md = (
                     f"### Dataset Preview (Phase 0 Fallback Mode)\n\n"
-                    f"- **Total Rows**: {total}\n"
+                    f"- **Tables Registered**: {', '.join(t.table_name for t in schema_contract.tables)}\n"
+                    f"- **Total Rows ({first_table})**: {total}\n"
                     f"- **DuckDB Query Time**: {preview.get('execution_time_ms', 0)}ms\n\n"
                     f"> [!TIP]\n"
                     f"> To enable full autonomous ReAct reasoning with Gemini, set `GEMINI_API_KEY` in `server/agentic/.env`.\n"
@@ -245,7 +286,7 @@ class ReActAgent:
             }
             return
 
-        # 3. ReAct loop with Google GenAI SDK
+        # 4. ReAct loop with Google GenAI SDK
         client = genai.Client(api_key=self.api_key)
         contents: List[types.Content] = [
             types.Content(role="user", parts=[types.Part.from_text(text=query)])
@@ -263,6 +304,7 @@ class ReActAgent:
             async for event in self.stream_turns(
                 client=client, model=self.model, contents=contents, config=config,
                 max_turns=self.max_turns, execute_tool=execute,
+                response_idle_timeout=response_idle_timeout,
             ):
                 if event["type"] == "done":
                     event["metrics"]["total_time_ms"] = round((time.perf_counter() - start_time) * 1000, 2)

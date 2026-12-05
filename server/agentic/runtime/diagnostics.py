@@ -62,7 +62,9 @@ async def count_gemini_request(_request: httpx.Request) -> None:
 
 
 POSTGRES_TOOLS = {"list_database_tables", "describe_database_table", "query_database"}
-E2B_TOOLS = {"execute_python", "generate_visualization", "list_files", "read_file", "write_file", "lookup_data"}
+DUCKDB_TOOLS = {"lookup_data", "run_duckdb_sql"}
+PYTHON_WORKER_TOOLS = {"run_python_stats", "run_python_code"}
+E2B_TOOLS = {"execute_python", "generate_visualization", "list_files", "read_file", "write_file"}
 # Tool trace text is public. Remove common credential forms before serializing it.
 SECRET_TEXT = re.compile(
     r"""(?i)(?:[a-z][a-z0-9+.-]*://[^\s/'"<>]+:[^\s/@'"<>]+@[^\s'"<>]+"""
@@ -141,6 +143,10 @@ def gemini_diagnostic(exc: Exception, *, turn: int | None = None, duration_ms: i
 def tool_component(name: str) -> str:
     if name in POSTGRES_TOOLS:
         return "PostgreSQL"
+    if name in DUCKDB_TOOLS:
+        return "DuckDB"
+    if name in PYTHON_WORKER_TOOLS:
+        return "PythonWorker"
     if name in E2B_TOOLS:
         return "E2B"
     return "Agent"
