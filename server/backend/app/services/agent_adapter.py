@@ -11,6 +11,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import aliased
 from sqlalchemy.orm import Session, sessionmaker
 
+from agentic.engine.ingestion import convert_bytes_to_parquet, sanitize_table_name
 from agentic.runtime.contracts import InputSource, ToolContext
 from ..connectors.service import ConnectionService
 from ..connectors.tools import database_inventory
@@ -90,6 +91,14 @@ class AgentToolAdapter:
                     "resource_type": resource.resource_type,
                     "size_bytes": file.size_bytes,
                     "path": input_path(f"{resource.id}-{resource.name}"),
+                    **(
+                        {
+                            "table_name": (resource.metadata_json or {}).get("table_name") or sanitize_table_name(resource.name),
+                            "sandbox_mount_path": f"/workspace/data/{(resource.metadata_json or {}).get('table_name') or sanitize_table_name(resource.name)}.parquet",
+                        }
+                        if resource.resource_type == "dataset"
+                        else {}
+                    ),
                 }
                 for resource, file in self._authorized_inputs(session, context, chat.workspace_id if chat else None)
             ]
@@ -128,6 +137,24 @@ class AgentToolAdapter:
                     session, context, chat.workspace_id if chat else None, resource_ids,
                 )
             }
+
+    def resolve_local_parquet_paths(self, context: ToolContext, resource_ids: tuple[str, ...]) -> dict[str, tuple[str, str]]:
+        """Return `{resource_id: (filename, local_parquet_path)}` for pre-ingested Snappy Parquet datasets."""
+        if context.transient_inputs is not None or not resource_ids:
+            return {}
+        resolved: dict[str, tuple[str, str]] = {}
+        with self._session_factory() as session:
+            chat = session.get(Chat, context.chat_id)
+            for resource, _file in self._authorized_inputs(
+                session, context, chat.workspace_id if chat else None, resource_ids,
+            ):
+                meta = resource.metadata_json or {}
+                parquet_rel = meta.get("parquet_storage_path")
+                if isinstance(parquet_rel, str) and parquet_rel:
+                    candidate = (self._storage._root / parquet_rel).resolve()
+                    if self._storage._root in candidate.parents and candidate.is_file():
+                        resolved[resource.id] = (resource.name, str(candidate))
+        return resolved
 
     def register_output(
         self, context: ToolContext, path: str, name: str, extension: str, digest: str, content: bytes,
@@ -171,6 +198,21 @@ class AgentToolAdapter:
                     )
                     session.add(file_object)
                     session.flush()
+                extra_meta: dict[str, Any] = {}
+                if extension in {".csv", ".tsv", ".parquet"}:
+                    ingested = convert_bytes_to_parquet(name, content)
+                    if ingested is not None and ingested.parquet_bytes is not None:
+                        if extension == ".parquet":
+                            parquet_rel = file_object.relative_storage_path
+                        else:
+                            parquet_rel = self._storage.store_bytes(ingested.parquet_bytes).relative_path
+                        extra_meta = {
+                            "parquet_storage_path": parquet_rel,
+                            "parquet_size_bytes": len(ingested.parquet_bytes),
+                            "table_name": ingested.table_name,
+                            "duckdb_schema": list(ingested.schema),
+                            **ingested.headers.to_metadata(),
+                        }
                 resource = Resource(
                     resource_type=resource_type,
                     file_object_id=file_object.id,
@@ -187,6 +229,7 @@ class AgentToolAdapter:
                         **({"workflow_step_id": context.workflow_step_id} if context.workflow_run_id else {}),
                         "input_resource_ids": [item["resource_id"] for item in context.input_resources],
                         **inspect_dataset(name, content),
+                        **extra_meta,
                     },
                 )
                 session.add(resource)

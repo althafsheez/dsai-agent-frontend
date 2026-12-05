@@ -30,6 +30,6 @@ def get_gemini_api_key() -> str | None:
 
 def get_gemini_model() -> str:
     """
-    Resolve default Gemini model. Defaults to gemini-3.1-flash-lite for sub-5s ultra-low latency.
+    Resolve default Gemini model. Defaults to gemini-3.6-flash for low latency and high reliability.
     """
-    return os.getenv("GEMINI_MODEL") or os.getenv("DSAI_DEFAULT_MODEL_ID") or "gemini-3.1-flash-lite"
+    return os.getenv("GEMINI_MODEL") or os.getenv("DSAI_DEFAULT_MODEL_ID") or "gemini-3.6-flash"

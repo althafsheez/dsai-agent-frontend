@@ -28,6 +28,8 @@ def _row_source(name: str, content: bytes):
     suffix = Path(name).suffix.lower()
     if suffix == ".csv":
         return csv.reader(io.StringIO(content.decode("utf-8-sig", errors="replace")))
+    if suffix == ".tsv":
+        return csv.reader(io.StringIO(content.decode("utf-8-sig", errors="replace")), delimiter="\t")
     if suffix == ".xlsx":
         return _xlsx_rows(content)
     return None

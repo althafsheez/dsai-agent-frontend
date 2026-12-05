@@ -338,8 +338,8 @@ async def test_selective_staging_through_backend_adapter(tmp_path, demo_headers,
                 assert not any(event["type"].startswith("tool.") for event in events)
                 return
 
-            assert executions == [run_id] * 3
-            assert [content for _, _, content in staged] == [b"value\n21\n", b"value\n5\n", b"value\n99\n"]
+            assert executions == [run_id] * 2
+            assert [content for _, _, content in staged] == [b"value\n21\n", b"value\n99\n"]
             assert all(upload_run_id == run_id for upload_run_id, _, _ in staged)
             assert acknowledged == list(outputs)
             started = [event["data"] for event in events if event["type"] == "tool.started"]
