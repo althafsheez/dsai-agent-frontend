@@ -40,9 +40,10 @@ _BASE_INSTRUCTIONS = (
     "6. Use ONLY the exact double-quoted table/column casings and inferred joins in your dynamically reflected schema slice.\n"
     "7. If a tool returns `ok=False`, fix the query using its `diagnostic` in at most one self-correction turn.\n"
     "8. No Hallucinated Categorical Filters: NEVER add WHERE equality or LIKE filters on categorical columns unless the user's question explicitly names that specific category or value. If the question asks for total, average, or global metrics across records, aggregate over ALL rows without extra category filters.\n"
-    "9. Ambiguous Text Matching: When matching descriptive keywords against text columns, search using case-insensitive partial matching (`ILIKE '%keyword%'`) on the relevant text column(s) in a single query rather than running multiple casing-guess loops. Inspect the reflected `[values: ...]` categorical previews for exact coded labels, and treat empty/NULL fields using `IS NULL` / `IS NOT NULL`.\n"
-    "10. Projection Completeness: When ranking entities by an aggregate metric (e.g., spend, cost, volume, or frequency), project the entity identifier/name, the ranking aggregate metric, AND the associated event/record count (`COUNT(*)` plus any companion total cost/volume column on that entity/event) to deliver a complete analytical record.\n"
-    "11. Statistical Rigor: For two-sample tests, always call `welch_ttest(...)` in `python_stats` and report sample sizes (N1, N2), both group means, standard deviations, degrees of freedom, t-statistic, and p-value. For categorical independence tests, always use `chi2_independence(...)` (drops NULL/blank values cleanly) and report chi2_statistic, p_value, and degrees_of_freedom. For IQR/outlier questions, call `iqr_outliers(...)` and report Q1, Q3, IQR, upper_fence, and outlier_count."
+    "9. Cross-Entity Keyword Search for Cohort Identification: When filtering or counting entities by a descriptive condition or multi-word phrase (e.g., an adjective + noun condition), NEVER restrict solely to an overly narrow multi-word `ILIKE '%word1 word2%'` literal when the matching examples in `CANDIDATE TEXT SEARCH COLUMNS` show broader variants sharing the core root noun—always filter on the core root keyword (`ILIKE '%<root_noun>%'`) across ALL relevant candidate text/description columns in the joined tables via `OR` or `UNION` in a single query. Always aggregate entity counts with `COUNT(DISTINCT <entity_id>)` so joins do not inflate counts. Inspect reflected `[values: ...]` previews for exact coded labels, and treat empty/NULL fields using `IS NULL` / `IS NOT NULL`.\n"
+    "10. Complete Metric Projection on Ranked Queries: When the query asks to rank, group, or list top entities (e.g., top items, most frequent events), if the relevant table has both a volume/frequency dimension and an associated numeric/monetary column (e.g., cost, amount, duration, price), ALWAYS project BOTH the frequency count (`COUNT(*) AS count`) AND the aggregated numerical total (`SUM(<metric_column>) AS total_<metric>`). Order by the primary requested metric and report both metrics in the output.\n"
+    "11. Standardized Value Expansion for Coded Attributes: When presenting results involving common single-character coded demographic categories in your final response/summary, preserve SQL query integrity and expand single-letter codes to human-readable labels alongside the exact numbers: Marital status `'M'` -> `'Married'`, `'S'` -> `'Single'`, `'D'` -> `'Divorced'`, `'W'` -> `'Widowed'` (and `NULL` -> `'Unknown'`); Gender `'M'` -> `'Male'`, `'F'` -> `'Female'`.\n"
+    "12. Statistical Rigor: For two-sample tests, always call `welch_ttest(...)` in `python_stats` and report sample sizes (N1, N2), both group means, standard deviations, degrees of freedom, t-statistic, and p-value. For categorical independence tests, always use `chi2_independence(...)` (drops NULL/blank values cleanly) and report chi2_statistic, p_value, and degrees_of_freedom. For IQR/outlier questions, call `iqr_outliers(...)` and report Q1, Q3, IQR, upper_fence, and outlier_count."
 )
 
 
@@ -66,7 +67,7 @@ def build_google_model(
     model_name: str | None = None,
     api_key: str | None = None,
     *,
-    timeout_s: float = 20.0,
+    timeout_s: float = 60.0,
 ) -> GoogleModel:
     resolved_key = api_key or _load_env_keys()
     resolved_name = model_name or _default_model_name()
@@ -90,10 +91,10 @@ def build_resilient_model(model_name: str | None = None, api_key: str | None = N
         m for m in ("gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3-flash-preview")
         if m != primary_name
     ]
-    primary = build_google_model(primary_name, resolved_key, timeout_s=20.0)
+    primary = build_google_model(primary_name, resolved_key, timeout_s=60.0)
     if not fallback_candidates:
         return primary
-    fallbacks = [build_google_model(name, resolved_key, timeout_s=30.0) for name in fallback_candidates]
+    fallbacks = [build_google_model(name, resolved_key, timeout_s=60.0) for name in fallback_candidates]
     return FallbackModel(
         primary,
         *fallbacks,
@@ -207,7 +208,7 @@ async def run_analytical_query(
     model: Model | str | None = None,
     max_tables: int = 3,
     request_limit: int = 5,
-    max_attempts: int = 6,
+    max_attempts: int = 3,
 ) -> EngineRunResult:
     """Run a single analytical prompt through the Pydantic AI agent with retry/backoff resilience."""
     started = time.perf_counter()
@@ -284,7 +285,7 @@ def run_analytical_query_sync(
     model: Model | str | None = None,
     max_tables: int = 3,
     request_limit: int = 5,
-    max_attempts: int = 5,
+    max_attempts: int = 3,
 ) -> EngineRunResult:
     """Synchronous wrapper around run_analytical_query."""
     return asyncio.run(

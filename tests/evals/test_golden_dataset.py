@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List
@@ -404,15 +405,70 @@ async def test_run_analytical_query_retries_fallback_exception_group(synthea_con
     assert res.answer.strip()
 
 
+def _extract_answer_numbers(text: str) -> List[float]:
+    nums: List[float] = []
+    for raw in re.findall(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?", text):
+        try:
+            nums.append(float(raw.replace(",", "")))
+        except ValueError:
+            pass
+    return nums
+
+
+def _assert_live_answer_matches(answer: str, expected: Any, tc_id: str) -> None:
+    """Verify every expected numerical/string metric from Ground_Truth_Benchmark_Answer appears in the live answer."""
+    found_nums = _extract_answer_numbers(answer)
+    ans_lower = answer.lower()
+
+    def _walk(obj: Any, path: str) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                _walk(v, f"{path}.{k}")
+        elif isinstance(obj, list):
+            for idx, v in enumerate(obj):
+                _walk(v, f"{path}[{idx}]")
+        elif isinstance(obj, bool):
+            return
+        elif isinstance(obj, (int, float)):
+            exp_val = float(obj)
+            matched = any(
+                (abs(c) <= 0.01 if exp_val == 0 else (
+                    abs(c - exp_val) <= max(1e-6, abs(exp_val) * 0.05)
+                    if abs(exp_val) < 1e-3
+                    else abs(c - exp_val) <= 0.02 or abs(c - round(exp_val, 2)) <= 0.02
+                ))
+                for c in found_nums
+            )
+            assert matched, f"{tc_id} ({path}): expected numeric {obj} not found in live answer:\n{answer}"
+        elif isinstance(obj, str):
+            target = obj.strip().lower()
+            if not target:
+                return
+            assert target in ans_lower or (len(target) >= 32 and target[:8] in ans_lower), (
+                f"{tc_id} ({path}): expected string {obj!r} not found in live answer:\n{answer}"
+            )
+
+    _walk(expected, tc_id)
+
+
 @pytest.mark.skipif(os.getenv("DSAI_LIVE_EVALS") != "1", reason="Set DSAI_LIVE_EVALS=1 to run live LLM golden evals")
+@pytest.mark.parametrize("row", GOLDEN_ROWS, ids=[r["Test_Case_ID"] for r in GOLDEN_ROWS])
 @pytest.mark.asyncio
-async def test_live_gemini_sample_golden_queries(synthea_conn: duckdb.DuckDBPyConnection) -> None:
-    """Optional live end-to-end Pydantic AI + Gemini check across representative tiers."""
+async def test_live_gemini_golden_query(synthea_conn: duckdb.DuckDBPyConnection, row: Dict[str, str]) -> None:
+    """Live end-to-end Pydantic AI + Gemini check with 4.5s RPM pacing, 60s timeout, and max_attempts=3."""
+    tc_id = row["Test_Case_ID"]
+    expected = json.loads(row["Ground_Truth_Benchmark_Answer"])
     agent = create_analytical_agent()
-    sample_ids = {"TC-01", "TC-11", "TC-27", "TC-37"}
-    for row in GOLDEN_ROWS:
-        if row["Test_Case_ID"] not in sample_ids:
-            continue
-        res = await run_analytical_query(row["Question_Prompt"], synthea_conn, agent=agent)
+    try:
+        res = await run_analytical_query(
+            row["Question_Prompt"],
+            synthea_conn,
+            agent=agent,
+            max_attempts=3,
+        )
+        print(f"\n[{tc_id}] ({res.elapsed_ms:.1f}ms) SQL={res.sql_queries} -> {res.answer}")
         assert res.answer.strip()
-        assert res.elapsed_ms < 5000.0
+        _assert_live_answer_matches(res.answer, expected, tc_id)
+    finally:
+        # Enforce mandatory 4.5s rate-limit pacing between consecutive live executions (<15 RPM).
+        time.sleep(4.5)

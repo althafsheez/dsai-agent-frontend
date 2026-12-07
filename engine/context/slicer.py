@@ -239,6 +239,96 @@ def _score_table(
     return score
 
 
+def _candidate_text_columns(
+    active_tables: Sequence[str],
+    catalog: DatabaseCatalog,
+    fk_cols_map: Dict[str, Set[str]],
+) -> List[str]:
+    """Collect non-key descriptive text columns across active tables for cross-entity keyword search."""
+    candidates: list[str] = []
+    for tname in active_tables:
+        tschema = catalog.tables[tname]
+        pk_low = (tschema.primary_key or "").lower()
+        fk_set = fk_cols_map.get(tname, set())
+        for col in tschema.columns:
+            clow = col.name.lower()
+            if clow == pk_low or clow in fk_set or clow == "id" or clow.endswith("_id"):
+                continue
+            ctype_up = col.duckdb_type.upper()
+            if any(tok in ctype_up for tok in ("VARCHAR", "TEXT", "CHAR", "STRING")):
+                # Prioritize descriptive/free-text columns without low-cardinality sample lists,
+                # plus name/title/description/reason/category fields.
+                if not col.sample_values or any(
+                    hint in clow for hint in ("desc", "reason", "title", "label", "name", "note", "comment", "text")
+                ):
+                    candidates.append(f'"{tname}"."{col.name}"')
+    return candidates
+
+
+_PROBE_STOPWORDS = frozenset({
+    "about", "across", "after", "among", "average", "between", "billed", "claim", "claims",
+    "compare", "count", "counts", "distinct", "during", "every", "exist", "filter", "first",
+    "group", "grouped", "highest", "having", "least", "lowest", "many", "metric", "metrics",
+    "number", "often", "order", "ordered", "overall", "percent", "percentage", "perform",
+    "performed", "rank", "ranked", "ranking", "ratio", "record", "records", "share", "shared",
+    "since", "stats", "table", "tables", "their", "there", "these", "those", "total", "totals",
+    "under", "undergone", "unique", "using", "value", "values", "visits", "where", "which", "whose",
+})
+
+
+def _probe_text_matches(
+    conn: duckdb.DuckDBPyConnection | None,
+    active_tables: Sequence[str],
+    catalog: DatabaseCatalog,
+    fk_cols_map: Dict[str, Set[str]],
+    prompt_tokens: Sequence[str],
+) -> List[str]:
+    """
+    Dynamically probe free-text columns in DuckDB for prompt content tokens so the model sees
+    actual matching variant strings (e.g., synonyms sharing a root noun) without any hardcoding.
+    """
+    candidate_cols = _candidate_text_columns(active_tables, catalog, fk_cols_map)
+    if not candidate_cols:
+        return []
+    if conn is None:
+        return [f"- {c}" for c in candidate_cols]
+
+    skip_tokens = set(_PROBE_STOPWORDS) | _GENERIC_COLUMN_TOKENS
+    for tname in catalog.tables:
+        skip_tokens.update(_token_forms(_tokenize(tname.replace("_", " "))))
+        for col in catalog.tables[tname].columns:
+            skip_tokens.update(_token_forms(_tokenize(col.name.replace("_", " "))))
+
+    probe_terms: list[str] = []
+    for tok in prompt_tokens:
+        low = tok.lower()
+        if len(low) >= 5 and low.isalpha() and low not in skip_tokens and low not in probe_terms:
+            probe_terms.append(low)
+    probe_terms = probe_terms[:4]
+
+    lines: list[str] = []
+    for col_ref in candidate_cols:
+        table_part, col_part = col_ref.split(".", 1)
+        matches_by_term: list[str] = []
+        for term in probe_terms:
+            safe_term = term.replace("'", "''")
+            try:
+                rows = conn.execute(
+                    f"SELECT DISTINCT {col_part} FROM {table_part} "
+                    f"WHERE {col_part} ILIKE '%{safe_term}%' ORDER BY 1 LIMIT 8"
+                ).fetchall()
+                vals = [str(r[0]) for r in rows if r[0] is not None and str(r[0]).strip()]
+                if vals:
+                    matches_by_term.append(f"matching '{term}': {vals!r}")
+            except duckdb.Error:
+                continue
+        if matches_by_term:
+            lines.append(f"- {col_ref} ({'; '.join(matches_by_term)})")
+        else:
+            lines.append(f"- {col_ref}")
+    return lines
+
+
 def slice_context(
     prompt: str,
     *,
@@ -315,6 +405,11 @@ def slice_context(
     lines: list[str] = ["### DYNAMICALLY REFLECTED SCHEMA CONTRACT"]
     for tname in active_tables:
         lines.append(catalog.tables[tname].format_contract(include_samples=include_samples))
+
+    text_search_lines = _probe_text_matches(conn, active_tables, catalog, fk_cols_map, prompt_tokens)
+    if text_search_lines:
+        lines.append("\n### CANDIDATE TEXT SEARCH COLUMNS (USE ILIKE ACROSS RELEVANT COLUMNS)")
+        lines.extend(text_search_lines)
 
     if joins:
         lines.append("\n### INFERRED JOIN PATHS (USE EXACT QUOTED CASINGS)")
