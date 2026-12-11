@@ -364,6 +364,7 @@ def slice_context(
     all_table_names_lower = {t.lower() for t in catalog.tables}
     has_graph = len(catalog.tables) > 1 and len(catalog.inferred_joins) > 0
 
+    dictionary_set = set(catalog.dictionary_tables)
     scores: Dict[str, int] = {
         tname: _score_table(
             prompt_lower,
@@ -373,7 +374,10 @@ def slice_context(
             tschema.columns,
             all_table_names_lower=all_table_names_lower,
             fk_cols=fk_cols_map.get(tname, set()),
-            is_disconnected=(has_graph and len(adj.get(tname, ())) == 0),
+            is_disconnected=(
+                (tname in dictionary_set)
+                or (has_graph and len(adj.get(tname, ())) == 0)
+            ),
         )
         for tname, tschema in catalog.tables.items()
     }

@@ -16,7 +16,7 @@ from pydantic_ai.models.test import TestModel
 
 from engine.context.contracts import inspect_duckdb_catalog, load_directory_into_duckdb, resolve_dataset_dir
 from engine.context.slicer import slice_context
-from engine.runtime.agent import build_engine_context, create_analytical_agent, run_analytical_query
+from engine.runtime.agent import AnalyticalResponse, build_engine_context, create_analytical_agent, run_analytical_query
 from engine.runtime.tools import execute_python_stats, execute_sql
 from engine.runtime.verification import verify_and_execute_sql
 
@@ -302,6 +302,8 @@ async def test_pydantic_ai_agent_with_test_model(synthea_conn: duckdb.DuckDBPyCo
     )
     assert run_res.elapsed_ms < LATENCY_BUDGET_MS
     assert len(run_res.tool_calls) >= 1
+    assert isinstance(run_res.structured_response, AnalyticalResponse)
+    assert run_res.usage.get("total_tokens", 0) > 0
 
 
 def test_python_stats_helpers_for_ttest_and_chi2(synthea_conn: duckdb.DuckDBPyConnection) -> None:
@@ -349,7 +351,7 @@ def test_python_stats_helpers_for_ttest_and_chi2(synthea_conn: duckdb.DuckDBPyCo
 
 
 def test_dynamic_introspection_arbitrary_schema() -> None:
-    """Prove 100% schema agnosticism by dynamically reflecting an unseen e-commerce DuckDB schema."""
+    """Prove 100% schema agnosticism (including dynamic dictionary discovery) on an unseen e-commerce schema."""
     conn = duckdb.connect(":memory:")
     try:
         conn.execute("""
@@ -357,21 +359,31 @@ def test_dynamic_introspection_arbitrary_schema() -> None:
             CREATE TABLE products (sku_id INTEGER, title VARCHAR, unit_price DOUBLE);
             CREATE TABLE orders (order_id INTEGER, customer_id INTEGER, order_status VARCHAR, order_total DOUBLE);
             CREATE TABLE order_items (item_id INTEGER, order_id INTEGER, sku_id INTEGER, qty INTEGER);
+            CREATE TABLE schema_glossary (table_name VARCHAR, field_name VARCHAR, definition VARCHAR);
             INSERT INTO customers VALUES (1, 'Ada', 'enterprise'), (2, 'Lin', 'self_serve'), (3, 'Sam', '');
             INSERT INTO products VALUES (10, 'Widget', 50.0), (11, 'Gadget', 120.0);
             INSERT INTO orders VALUES (100, 1, 'shipped', 250.0), (101, 2, 'pending', 120.0), (102, 1, 'shipped', 300.0);
             INSERT INTO order_items VALUES (1, 100, 10, 5), (2, 101, 11, 1), (3, 102, 11, 2);
+            INSERT INTO schema_glossary VALUES
+                ('orders', 'order_status', 'Fulfillment state: shipped or pending'),
+                ('customers', 'segment', 'Billing tier classification');
         """)
         catalog = inspect_duckdb_catalog(conn)
-        assert set(catalog.tables.keys()) == {"customers", "orders", "order_items", "products"}
+        assert "schema_glossary" in catalog.dictionary_tables
+        assert {"customers", "orders", "order_items", "products"}.issubset(set(catalog.tables.keys()))
         assert catalog.tables["customers"].primary_key == "customer_id"
         assert catalog.tables["orders"].primary_key == "order_id"
         assert '"orders"."customer_id" = "customers"."customer_id"' in catalog.inferred_joins.values()
         assert '"order_items"."order_id" = "orders"."order_id"' in catalog.inferred_joins.values()
-        assert "shipped" in next(c for c in catalog.tables["orders"].columns if c.name == "order_status").sample_values
+        status_col = next(c for c in catalog.tables["orders"].columns if c.name == "order_status")
+        assert "shipped" in status_col.sample_values
+        assert "Fulfillment state" in status_col.description
 
         pruned = slice_context("Total order revenue for shipped enterprise customers", conn=conn, max_tables=3)
         assert {"customers", "orders"}.issubset(set(pruned.active_tables))
+        assert "schema_glossary" not in pruned.active_tables
+        assert "(sample values:" in pruned.schema_slice
+        assert "Fulfillment state" in pruned.schema_slice
     finally:
         conn.close()
 
@@ -451,24 +463,83 @@ def _assert_live_answer_matches(answer: str, expected: Any, tc_id: str) -> None:
     _walk(expected, tc_id)
 
 
+def _record_live_report(entry: Dict[str, Any]) -> None:
+    report_path = os.getenv("DSAI_LIVE_REPORT_PATH")
+    if not report_path:
+        return
+    path = Path(report_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry) + "\n")
+
+
+def _eval_pace_seconds() -> float:
+    raw = os.getenv("DSAI_EVAL_PACE_SECONDS")
+    if raw is not None and raw.strip():
+        return max(0.0, float(raw))
+    return 4.5 if os.getenv("DSAI_LIVE_EVALS") == "1" else 0.0
+
+
 @pytest.mark.skipif(os.getenv("DSAI_LIVE_EVALS") != "1", reason="Set DSAI_LIVE_EVALS=1 to run live LLM golden evals")
 @pytest.mark.parametrize("row", GOLDEN_ROWS, ids=[r["Test_Case_ID"] for r in GOLDEN_ROWS])
 @pytest.mark.asyncio
 async def test_live_gemini_golden_query(synthea_conn: duckdb.DuckDBPyConnection, row: Dict[str, str]) -> None:
-    """Live end-to-end Pydantic AI + Gemini check with 4.5s RPM pacing, 60s timeout, and max_attempts=3."""
+    """Live end-to-end Pydantic AI + Gemini check with configurable RPM pacing, 12s timeout, and 3-retry backoff."""
     tc_id = row["Test_Case_ID"]
+    tier = row.get("Tier", "")
     expected = json.loads(row["Ground_Truth_Benchmark_Answer"])
     agent = create_analytical_agent()
+    t0 = time.perf_counter()
     try:
         res = await run_analytical_query(
             row["Question_Prompt"],
             synthea_conn,
             agent=agent,
-            max_attempts=3,
+            max_retries=3,
         )
-        print(f"\n[{tc_id}] ({res.elapsed_ms:.1f}ms) SQL={res.sql_queries} -> {res.answer}")
-        assert res.answer.strip()
-        _assert_live_answer_matches(res.answer, expected, tc_id)
+        print(f"\n[{tc_id}] ({res.elapsed_ms:.1f}ms) usage={res.usage} SQL={res.sql_queries} -> {res.answer}")
+        try:
+            assert res.answer.strip()
+            _assert_live_answer_matches(res.answer, expected, tc_id)
+        except AssertionError as exc:
+            _record_live_report({
+                "id": tc_id,
+                "tier": tier,
+                "status": "FAIL",
+                "elapsed_ms": res.elapsed_ms,
+                "tool_ms": getattr(res.last_tool_result, "execution_time_ms", None),
+                "usage": res.usage,
+                "tool_call_list": res.tool_calls,
+                "note": str(exc).splitlines()[0][:240],
+                "answer": res.answer,
+            })
+            raise
+        _record_live_report({
+            "id": tc_id,
+            "tier": tier,
+            "status": "PASS",
+            "elapsed_ms": res.elapsed_ms,
+            "tool_ms": getattr(res.last_tool_result, "execution_time_ms", None),
+            "usage": res.usage,
+            "tool_call_list": res.tool_calls,
+            "note": "Exact match",
+        })
+    except AssertionError:
+        raise
+    except Exception as exc:
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+        _record_live_report({
+            "id": tc_id,
+            "tier": tier,
+            "status": "ERROR",
+            "elapsed_ms": elapsed_ms,
+            "tool_ms": None,
+            "usage": {},
+            "tool_call_list": [],
+            "note": f"{type(exc).__name__}: {str(exc)[:240]}",
+        })
+        raise
     finally:
-        # Enforce mandatory 4.5s rate-limit pacing between consecutive live executions (<15 RPM).
-        time.sleep(4.5)
+        pace_s = _eval_pace_seconds()
+        if pace_s > 0.0:
+            time.sleep(pace_s)

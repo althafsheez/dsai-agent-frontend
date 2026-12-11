@@ -48,7 +48,7 @@ class TableSchema:
             part = f'"{col.name}" ({col.duckdb_type})'
             if include_samples and col.sample_values:
                 preview = ", ".join(repr(v) for v in col.sample_values[:12])
-                part += f" [values: {preview}]"
+                part += f" (sample values: {preview})"
             if col.description:
                 part += f" — {col.description}"
             col_parts.append(part)
@@ -65,6 +65,7 @@ class DatabaseCatalog:
     inferred_joins: Dict[str, str]
     dialect_rules: Dict[str, str] = field(default_factory=lambda: dict(UNIVERSAL_DIALECT_RULES))
     metric_definitions: Dict[str, str] = field(default_factory=dict)
+    dictionary_tables: Tuple[str, ...] = ()
 
 
 def _singularize(name: str) -> str:
@@ -226,6 +227,88 @@ def load_semantic_spec(spec_path: str | Path) -> Dict[str, Any]:
     return data
 
 
+_DICT_TABLE_COL_NAMES = frozenset({"table", "table_name", "entity", "dataset", "relation"})
+_DICT_FIELD_COL_NAMES = frozenset({"field", "field_name", "column", "column_name", "col", "attribute", "attr"})
+_DICT_DESC_COL_NAMES = frozenset({"description", "definition", "meaning", "notes", "comment", "doc", "summary"})
+
+
+def _discover_dictionary_metadata(
+    conn: duckdb.DuckDBPyConnection,
+    raw_meta: Mapping[str, Tuple[int, List[Tuple[str, str, bool]]]],
+) -> Tuple[Tuple[str, ...], Dict[str, str], Dict[Tuple[str, str], str], Dict[str, str]]:
+    """
+    Auto-detect any small metadata/data-dictionary table dynamically by inspecting column roles
+    (field/column + description/definition, plus optional table column) and matching its entries
+    against reflected catalog tables/columns. Returns:
+    (dictionary_table_names, table_notes, {(table_low, col_low): desc}, {col_low: desc}).
+    """
+    all_table_lows = {t.lower() for t in raw_meta}
+    all_col_lows = {
+        c_name.lower()
+        for _cnt, cols in raw_meta.values()
+        for c_name, _ctype, _null in cols
+    }
+
+    dict_tables: list[str] = []
+    table_notes: Dict[str, str] = {}
+    scoped_col_descs: Dict[Tuple[str, str], str] = {}
+    global_col_descs: Dict[str, str] = {}
+
+    for tname, (row_count, cols) in raw_meta.items():
+        if row_count <= 0 or row_count > 500:
+            continue
+        text_cols = [cname for cname, ctype, _null in cols if _is_text_type(ctype)]
+        if len(text_cols) < 2:
+            continue
+
+        field_col = next((c for c in text_cols if c.lower() in _DICT_FIELD_COL_NAMES), None)
+        desc_col = next((c for c in text_cols if c.lower() in _DICT_DESC_COL_NAMES), None)
+        table_col = next((c for c in text_cols if c.lower() in _DICT_TABLE_COL_NAMES), None)
+        if not field_col or not desc_col or field_col == desc_col:
+            continue
+
+        q_table = '"' + tname.replace('"', '""') + '"'
+        q_field = '"' + field_col.replace('"', '""') + '"'
+        q_desc = '"' + desc_col.replace('"', '""') + '"'
+        try:
+            if table_col:
+                q_tcol = '"' + table_col.replace('"', '""') + '"'
+                rows = conn.execute(f"SELECT {q_tcol}, {q_field}, {q_desc} FROM {q_table}").fetchall()
+            else:
+                rows = [(None, r[0], r[1]) for r in conn.execute(f"SELECT {q_field}, {q_desc} FROM {q_table}").fetchall()]
+        except duckdb.Error:
+            continue
+
+        matched_entries = 0
+        temp_notes: Dict[str, str] = {}
+        temp_scoped: Dict[Tuple[str, str], str] = {}
+        temp_global: Dict[str, str] = {}
+
+        for raw_t, raw_f, raw_d in rows:
+            desc_val = str(raw_d).strip() if raw_d is not None else ""
+            if not desc_val:
+                continue
+            t_low = str(raw_t).strip().lower() if raw_t is not None else ""
+            f_low = str(raw_f).strip().lower() if raw_f is not None else ""
+            if t_low and not f_low and t_low in all_table_lows:
+                temp_notes[t_low] = desc_val
+                matched_entries += 1
+            elif f_low and f_low in all_col_lows:
+                if t_low and t_low in all_table_lows:
+                    temp_scoped[(t_low, f_low)] = desc_val
+                else:
+                    temp_global[f_low] = desc_val
+                matched_entries += 1
+
+        if matched_entries > 0:
+            dict_tables.append(tname)
+            table_notes.update(temp_notes)
+            scoped_col_descs.update(temp_scoped)
+            global_col_descs.update(temp_global)
+
+    return tuple(dict_tables), table_notes, scoped_col_descs, global_col_descs
+
+
 def inspect_duckdb_catalog(
     conn: duckdb.DuckDBPyConnection,
     *,
@@ -236,7 +319,7 @@ def inspect_duckdb_catalog(
 ) -> DatabaseCatalog:
     """
     Dynamically reflect tables, columns, datatypes, row counts, categorical values,
-    and probable foreign-key joins from a live DuckDB connection.
+    auto-discovered dictionary descriptions, and probable foreign-key joins from DuckDB.
     """
     spec: Dict[str, Any] = dict(semantic_spec or {})
     if semantic_spec_path is not None:
@@ -249,7 +332,7 @@ def inspect_duckdb_catalog(
     table_rows = conn.execute("SHOW TABLES").fetchall()
     table_names = sorted(str(r[0]) for r in table_rows)
 
-    tables: Dict[str, TableSchema] = {}
+    raw_meta: Dict[str, Tuple[int, List[Tuple[str, str, bool]]]] = {}
     for table_name in table_names:
         quoted_table = '"' + table_name.replace('"', '""') + '"'
         desc_rows = conn.execute(f"DESCRIBE {quoted_table}").fetchall()
@@ -259,25 +342,40 @@ def inspect_duckdb_catalog(
             col_type = str(row[1])
             nullable = str(row[2]).upper() != "NO" if len(row) > 2 and row[2] is not None else True
             raw_cols.append((col_name, col_type, nullable))
-
         cnt_res = conn.execute(f"SELECT COUNT(*) FROM {quoted_table}").fetchone()
         row_count = int(cnt_res[0]) if cnt_res else 0
+        raw_meta[table_name] = (row_count, raw_cols)
 
+    dict_tables, dict_table_notes, scoped_col_descs, global_col_descs = _discover_dictionary_metadata(conn, raw_meta)
+
+    tables: Dict[str, TableSchema] = {}
+    for table_name in table_names:
+        row_count, raw_cols = raw_meta[table_name]
         samples = (
             _fetch_low_cardinality_samples(conn, table_name, raw_cols, max_distinct=max_distinct_samples)
-            if sample_categories
+            if sample_categories and table_name not in dict_tables
             else {}
         )
 
         t_meta = spec_tables.get(table_name, {}) if isinstance(spec_tables.get(table_name), Mapping) else {}
         col_descriptions = t_meta.get("columns", {}) if isinstance(t_meta.get("columns"), Mapping) else {}
 
+        def _col_desc(cname: str) -> str:
+            explicit = str(col_descriptions.get(cname, "")).strip()
+            if explicit:
+                return explicit
+            return (
+                scoped_col_descs.get((table_name.lower(), cname.lower()))
+                or global_col_descs.get(cname.lower())
+                or ""
+            )
+
         col_specs = tuple(
             ColumnSpec(
                 name=cname,
                 duckdb_type=ctype,
                 nullable=nullable,
-                description=str(col_descriptions.get(cname, "")),
+                description=_col_desc(cname),
                 sample_values=samples.get(cname, ()),
             )
             for cname, ctype, nullable in raw_cols
@@ -285,7 +383,10 @@ def inspect_duckdb_catalog(
 
         explicit_pk = t_meta.get("primary_key") if isinstance(t_meta.get("primary_key"), str) else None
         inferred_pk = explicit_pk or _infer_primary_key(table_name, col_specs)
-        table_notes = str(t_meta.get("notes", "")) if t_meta.get("notes") else ""
+        table_notes = (
+            str(t_meta.get("notes", "")).strip()
+            or dict_table_notes.get(table_name.lower(), "")
+        )
 
         tables[table_name] = TableSchema(
             name=table_name,
@@ -306,6 +407,7 @@ def inspect_duckdb_catalog(
         inferred_joins=inferred_joins,
         dialect_rules=dict(UNIVERSAL_DIALECT_RULES),
         metric_definitions=metrics,
+        dictionary_tables=dict_tables,
     )
 
 
@@ -318,7 +420,7 @@ def resolve_dataset_dir(
     candidates: list[Path] = []
     if explicit_dir is not None:
         candidates.append(Path(explicit_dir))
-    env_dir = os.getenv("DSAI_DATASET_DIR") or os.getenv("DSAI_SYNTHEA_DATA_DIR")
+    env_dir = os.getenv("DSAI_DATASET_DIR")
     if env_dir:
         candidates.append(Path(env_dir))
     repo_root = Path(__file__).resolve().parents[2]

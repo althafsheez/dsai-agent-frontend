@@ -1,4 +1,4 @@
-from .agent import EngineRunResult, build_engine_context, create_analytical_agent, run_analytical_query, run_analytical_query_sync
+from .agent import AnalyticalResponse, EngineRunResult, build_engine_context, create_analytical_agent, run_analytical_query, run_analytical_query_sync
 from .tools import (
     ChiSquarePayload,
     EngineContext,
@@ -16,6 +16,7 @@ from .tools import (
 from .verification import VerificationResult, validate_read_only_sql, verify_and_execute_sql
 
 __all__ = [
+    "AnalyticalResponse",
     "ChiSquarePayload",
     "EngineContext",
     "EngineRunResult",
